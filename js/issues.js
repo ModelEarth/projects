@@ -4277,7 +4277,7 @@ class GitHubIssuesManager {
     }
 
     // State management
-    updateHash() {
+   updateHash() {
         const params = new URLSearchParams();
         Object.entries(this.filters).forEach(([key, value]) => {
             if (value && value !== 'all' && value !== '') {
@@ -4288,19 +4288,13 @@ class GitHubIssuesManager {
         const newHash = params.toString();
         const currentHash = window.location.hash.substring(1);
 
-        // Check if hash actually changed and clear cache if needed
+        // Task 3a: Watch for filter hash changes and clear only the filtered cache
+        // Task 3b: Preserve base/unfiltered cache and repository issue caches
         if (this.previousFilterHash !== null && newHash !== currentHash) {
             const filtersChanged = this.hasFiltersChanged(this.previousFilterHash, newHash);
 
             if (filtersChanged) {
-                // Only clear filtered cache, preserve base cache
                 localStorage.removeItem('github_issues_filtered_cache');
-
-                // Clear repository-specific caches
-                this.clearRepositoryCache();
-
-                // Clear memory cache
-                this.repositoryIssues = {};
             }
         }
 
@@ -4372,7 +4366,7 @@ class GitHubIssuesManager {
         return false;
     }
 
-    // Handle hash changes with cache invalidation for browser back/forward navigation
+   // Handle hash changes with cache invalidation for URL edits & browser back/forward navigation
     async handleHashChange() {
         const currentHash = window.location.hash.substring(1);
 
@@ -4380,17 +4374,25 @@ class GitHubIssuesManager {
             const filtersChanged = this.hasFiltersChanged(this.previousFilterHash, currentHash);
 
             if (filtersChanged) {
-                // Only clear filtered cache, preserve base cache
+                // Clear filtered cache only; retain base unfiltered cache (Task 3a & 3b)
                 localStorage.removeItem('github_issues_filtered_cache');
-                this.clearRepositoryCache();
-                this.repositoryIssues = {};
             }
         }
 
         this.previousFilterHash = currentHash;
-        await this.loadFromHash();
-    }
 
+        // Preserve currently active repo selection unless overridden by hash
+        const currentRepo = this.filters.repo;
+        this.filters = this.getFiltersFromHash(currentHash);
+        const hashParams = new URLSearchParams(currentHash);
+        if (!hashParams.has('repo') && currentRepo) {
+            this.filters.repo = currentRepo;
+        }
+
+        await this.loadFromHash();
+        this.updateFilterUI();
+        this.filterAndDisplayIssues();
+    }
     async loadFromHash() {
         const hash = window.location.hash.substring(1);
         if (!hash) return;
@@ -4411,6 +4413,11 @@ class GitHubIssuesManager {
                 this.filters[key] = value;
             }
         });
+
+        // Prevent folder path ('hub') from breaking default repo filtering when 'repo' is omitted in hash
+        if (!params.has('repo') && this.filters.repo === 'hub') {
+            this.filters.repo = 'projects';
+        }
 
         // If we have a custom repo from the hash, Add it to the repository list
         if (customRepo && customRepo !== 'all') {
@@ -4892,50 +4899,70 @@ class GitHubIssuesManager {
         });
     }
 
-    loadFromCache() {
+
+   loadFromCache() {
         try {
-            // Try to load from appropriate cache based on current filter state
             const isDefaultState = this.isDefaultFilterState();
             const cacheKey = isDefaultState ? 'github_issues_base_cache' : 'github_issues_filtered_cache';
-
-            let cached = localStorage.getItem(cacheKey);
-
-            // If no filtered cache exists but we have base cache, use base cache
-            // This allows filters to work on top of cached base data
-            if (!cached && !isDefaultState) {
-                cached = localStorage.getItem('github_issues_base_cache');
-            }
-
-            if (!cached) return null;
-
-            const data = JSON.parse(cached);
-
-            // Check if cache is less than configured duration old
             const maxAge = this.cacheConfig.duration * 60 * 1000;
-            const cacheAge = Date.now() - data.timestamp;
-            if (cacheAge > maxAge) {
-                // Remove expired cache
-                localStorage.removeItem(cacheKey);
-                return null;
+
+            // 1. Always validate base cache age (Task 3b: retain unfiltered cache until reload after >10 mins)
+            const baseRaw = localStorage.getItem('github_issues_base_cache');
+            let validBaseData = null;
+            if (baseRaw) {
+                const parsedBase = JSON.parse(baseRaw);
+                if (Date.now() - parsedBase.timestamp > maxAge) {
+                    localStorage.removeItem('github_issues_base_cache');
+                } else {
+                    validBaseData = parsedBase;
+                }
             }
 
-            if (data.filters) {
-                this.filters = { ...this.filters, ...data.filters };
+            // 2. If filters are active, check filtered cache first
+            let cachedData = null;
+            if (!isDefaultState) {
+                const filteredRaw = localStorage.getItem('github_issues_filtered_cache');
+                if (filteredRaw) {
+                    const parsedFiltered = JSON.parse(filteredRaw);
+                    const isExpired = (Date.now() - parsedFiltered.timestamp) > maxAge;
+                    const cachedFilterHash = parsedFiltered.filters ? this.getFilterHash(parsedFiltered.filters) : '';
+                    const currentFilterHash = this.getFilterHash(this.filters);
+
+                    // Clear filtered cache if expired OR if stored filters do not match current URL hash/filters
+                    if (isExpired || cachedFilterHash !== currentFilterHash) {
+                        localStorage.removeItem('github_issues_filtered_cache');
+                    } else {
+                        cachedData = parsedFiltered;
+                    }
+                }
+
+                // Fallback to valid base cache so new filters run locally without extra GitHub API calls
+                if (!cachedData && validBaseData) {
+                    cachedData = validBaseData;
+                }
+            } else {
+                cachedData = validBaseData;
+            }
+
+            if (!cachedData) return null;
+
+            // Only restore cached filters when no URL hash is present and state is default
+            if (isDefaultState && !window.location.hash && cachedData.filters) {
+                this.filters = { ...this.filters, ...cachedData.filters };
             }
 
             // Set up cache expiration timer if auto-refresh is enabled and we have a token
+            const cacheAge = Date.now() - cachedData.timestamp;
             if (this.cacheConfig.autoRefresh && this.githubToken) {
                 this.setupCacheExpirationTimer(maxAge - cacheAge);
-            } else if (!this.githubToken) {
             }
 
-            return data;
+            return cachedData;
         } catch (error) {
             console.warn('Failed to load from cache:', error);
             return null;
         }
     }
-
     // Repository-specific cache methods
     loadRepositoryFromCache(repoName, projectstatus = 'open') {
         try {
